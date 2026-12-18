@@ -12,6 +12,7 @@ import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -94,6 +95,16 @@ public final class FactLedger {
         if (storeRoot == null) {
             return;
         }
+        PlayerFacts existing = playerFacts.get(player);
+        if (existing != null && existing.isDirty()) {
+            // 上次断线保存失败而保留的未落盘状态比磁盘更新：先重试落盘，
+            // 仍失败则继续用内存状态，不能被磁盘旧档覆盖掉。
+            saveIfChanged(player);
+            if (existing.isDirty()) {
+                LOGGER.warn("Keeping unsaved in-memory facts for player {} (disk copy is older)", player);
+                return;
+            }
+        }
         Path file = file(player);
         if (!Files.isRegularFile(file)) {
             playerFacts.put(player, new PlayerFacts());
@@ -118,22 +129,30 @@ public final class FactLedger {
         }
     }
 
-    /** 先落盘（若 dirty）再移除内存状态；断线清理用。 */
+    /**
+     * 先落盘（若 dirty）再移除内存状态；断线清理用。
+     * 落盘失败时保留内存状态（仍 dirty），等后续 {@link #saveAll()} / 重连时重试，
+     * 不因一次瞬时 IO 失败就把玩家进度丢掉。
+     */
     public void unloadForPlayer(UUID player) {
         saveIfChanged(player);
-        playerFacts.remove(player);
+        PlayerFacts facts = playerFacts.get(player);
+        if (facts == null || !facts.isDirty()) {
+            playerFacts.remove(player);
+        }
     }
 
     // ===== Persistence =====
 
-    /** 仅 dirty 时落盘并清脏位；未初始化时直接返回。 */
+    /** 仅 dirty 时落盘，成功才清脏位（失败保留 dirty 待重试）；未初始化时直接返回。 */
     public void saveIfChanged(UUID player) {
         PlayerFacts facts = playerFacts.get(player);
         if (facts == null || !facts.isDirty() || storeRoot == null) {
             return;
         }
-        savePlayer(player, facts);
-        facts.markClean();
+        if (savePlayer(player, facts)) {
+            facts.markClean();
+        }
     }
 
     /** 落盘所有 dirty 玩家（关卡保存 / 服务端停止）。 */
@@ -147,8 +166,9 @@ public final class FactLedger {
             }
             UUID player = entry.getKey();
             try {
-                savePlayer(player, entry.getValue());
-                entry.getValue().markClean();
+                if (savePlayer(player, entry.getValue())) {
+                    entry.getValue().markClean();
+                }
             } catch (RuntimeException e) {
                 // IO 边界：单个玩家序列化 / 写入失败不影响其余玩家继续落盘
                 FatalErrors.rethrowIfFatal(e);
@@ -158,7 +178,13 @@ public final class FactLedger {
         }
     }
 
-    private void savePlayer(UUID player, PlayerFacts facts) {
+    /**
+     * 落盘单个玩家；失败只记日志、不抛出。
+     *
+     * @return 是否真正写到了目标文件——调用方据此决定是否清脏位，
+     *         失败时必须保留 dirty，否则瞬时 IO 错误会永久吞掉这次变更
+     */
+    private boolean savePlayer(UUID player, PlayerFacts facts) {
         Path tmp = storeRoot.resolve(player + ".snbt.tmp");
         try {
             CompoundTag root = new CompoundTag();
@@ -169,16 +195,25 @@ public final class FactLedger {
             }
             root.put("facts", list);
             Files.writeString(tmp, new StringTagVisitor().visit(root));
-            Files.move(tmp, file(player), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(tmp, file(player),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                // 跨文件系统等场景不支持原子移动：退回普通替换，不能因此每次都保存失败
+                Files.move(tmp, file(player), StandardCopyOption.REPLACE_EXISTING);
+            }
+            return true;
         } catch (IOException e) {
             LOGGER.error("Failed to save facts for player {} (file: {})", player, file(player), e);
             deleteTmp(tmp);
+            return false;
         } catch (RuntimeException e) {
             // 序列化 / 路径构造等运行时失败：同样只停该玩家，清理临时文件后不向上抛
             FatalErrors.rethrowIfFatal(e);
             LOGGER.error("Failed to serialize facts for player {} (file: {}): 该玩家状态本次未落盘",
                     player, file(player), e);
             deleteTmp(tmp);
+            return false;
         }
     }
 

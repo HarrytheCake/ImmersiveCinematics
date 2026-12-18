@@ -65,7 +65,16 @@ public final class TextureLoader {
         ResourceLocation cached = textureCache.get(fileName);
         if (cached != null) return cached;
 
-        Path filePath = ResourcePath.resolve(fileName);
+        Path filePath;
+        try {
+            filePath = ResourcePath.resolve(fileName);
+        } catch (IllegalArgumentException e) {
+            // 越界 / 绝对路径按缺失处理（只报一次，不逐帧刷屏）
+            if (MISSING_REPORTED.add("invalid:" + fileName)) {
+                LOGGER.warn("Texture path invalid: {}（只允许 resource/ 目录内的相对路径，该图层/图片将按缺失处理）", fileName);
+            }
+            return null;
+        }
         if (!Files.exists(filePath)) {
             if (MISSING_REPORTED.add(filePath.toString())) {
                 LOGGER.warn("Texture file not found: {}（该图层/图片将按缺失处理）", filePath);

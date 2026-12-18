@@ -702,6 +702,7 @@ public final class ObjectValidator {
                     issues.add(prefix + "path: image 素材扩展名必须是 .png/.gif/.mp4/.webm/.mkv（当前: "
                             + path + "）");
                 }
+                checkResourcePath("path", path);
             }
         }
 
@@ -715,10 +716,14 @@ public final class ObjectValidator {
         // ------------------------------------------------------------------
 
         private void checkAudio() {
+            // source=minecraft 时 sound 是原版资源事件 id，不是文件路径，不做路径校验
+            if (!"minecraft".equals(valueOf("source"))) {
+                checkResourcePath("sound", valueOf("sound"));
+            }
             double fadeIn = staticNumber("fade_in", 0d);
             double fadeOut = staticNumber("fade_out", 0d);
-            if (duration != null && duration > 0f && fadeIn > 0d && fadeOut > 0d
-                    && fadeIn + fadeOut > duration) {
+            // 与 AudioTrackPlayer.beginWindow 同口径：单侧 fade 超过时长运行时同样整段跳过
+            if (duration != null && duration > 0f && fadeIn + fadeOut > duration) {
                 issues.add(prefix + "fade_in + fade_out 超过片段时长（"
                         + fmt(fadeIn) + " + " + fmt(fadeOut) + " > " + fmt(duration)
                         + "），运行时整段跳过");
@@ -730,6 +735,7 @@ public final class ObjectValidator {
         // ------------------------------------------------------------------
 
         private void checkAdjust() {
+            checkResourcePath("lut", valueOf("lut"));
             Prop prop = props.get("lut_input_gamma");
             if (prop == null || !prop.hasValue) {
                 return;
@@ -738,6 +744,50 @@ public final class ObjectValidator {
             if (gamma != null && gamma <= 0f) {
                 issues.add(prefix + "lut_input_gamma: 必须 > 0");
             }
+        }
+
+        /**
+         * 资源文件字段（{@code sound} / {@code path} / {@code lut}）必须是
+         * {@code resource/} 目录内的相对路径：运行时 {@code ResourcePath.resolve}
+         * 会拒绝绝对路径 / 盘符 / {@code ..} 逃逸，校验期提前报出而不是等播放时静默缺失。
+         * 空值不在这里报（必填 / 缺省口径由 schema 检查负责）。
+         */
+        private void checkResourcePath(String field, String path) {
+            if (path == null || path.isBlank()) {
+                return;
+            }
+            if (!isContainedRelativePath(path)) {
+                issues.add(prefix + field + ": 必须是 resource/ 目录内的相对路径，"
+                        + "不允许绝对路径或 .. 逃逸（当前: " + path + "）");
+            }
+        }
+
+        /** 纯词法包含判定（与 {@code ResourcePath.resolve} 同口径，不碰文件系统）。 */
+        private static boolean isContainedRelativePath(String path) {
+            String rel = path.replace('\\', '/');
+            if (rel.startsWith("/")) {
+                return false;
+            }
+            if (rel.length() >= 2 && rel.charAt(1) == ':'
+                    && ((rel.charAt(0) >= 'A' && rel.charAt(0) <= 'Z')
+                        || (rel.charAt(0) >= 'a' && rel.charAt(0) <= 'z'))) {
+                return false;
+            }
+            int depth = 0;
+            for (String segment : rel.split("/")) {
+                if (segment.isEmpty() || segment.equals(".")) {
+                    continue;
+                }
+                if (segment.equals("..")) {
+                    if (depth == 0) {
+                        return false;
+                    }
+                    depth--;
+                } else {
+                    depth++;
+                }
+            }
+            return depth > 0;
         }
 
         // ------------------------------------------------------------------

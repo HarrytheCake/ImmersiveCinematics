@@ -39,7 +39,18 @@ public final class CubeLutLoader {
         if (fileName == null || fileName.isEmpty()) {
             return null;
         }
-        return loadFile(ResourcePath.resolve(fileName), fileName);
+        // 越界 / 绝对路径按「无 LUT」处理（不抛给调用方）；负缓存避免每帧重复报错
+        String invalidKey = "invalid:" + fileName;
+        if (FAILED.contains(invalidKey)) {
+            return null;
+        }
+        try {
+            return loadFile(ResourcePath.resolve(fileName), fileName);
+        } catch (IllegalArgumentException e) {
+            FAILED.add(invalidKey);
+            ErrorLog.log("LUT", "LUT 路径非法（" + fileName + "）：只允许 resource/ 目录内的相对路径，本次不做 LUT");
+            return null;
+        }
     }
 
     /**
