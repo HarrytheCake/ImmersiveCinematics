@@ -22,7 +22,10 @@ public class RuleCommandSource extends CommandSourceStack {
      */
     public RuleCommandSource(ServerPlayer player, int permissionLevel) {
         super(player, player.position(), player.getRotationVector(),
-                player.serverLevel(), permissionLevel, player.getName().getString(),
+                player.serverLevel(),
+                // 汇点钳制：配置层已限 0~4，这里再兜一层，任何来源的越界值都不能抬高权限
+                Math.max(0, Math.min(4, permissionLevel)),
+                player.getName().getString(),
                 player.getDisplayName(), player.server, player);
     }
 

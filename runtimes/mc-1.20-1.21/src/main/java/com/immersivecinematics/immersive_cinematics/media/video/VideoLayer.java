@@ -215,7 +215,14 @@ public final class VideoLayer implements OverlayLayer {
             return;
         }
 
-        Path file = ResourcePath.resolve(path);
+        Path file;
+        try {
+            file = ResourcePath.resolve(path);
+        } catch (IllegalArgumentException e) {
+            // 越界 / 绝对路径：不把任意路径交给 ffprobe，按素材错误处理
+            markError("视频路径非法（只允许 resource/ 目录内的相对路径）：" + path);
+            return;
+        }
         VideoMetadata probed = VideoProbe.probe(file);
         if (probed == null) {
             markError("视频探测失败（文件缺失或损坏）：" + file);

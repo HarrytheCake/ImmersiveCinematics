@@ -53,22 +53,24 @@ public class FabricConfig implements Config.ConfigProvider {
             saveDefaults();
         }
 
+        // 范围与 ForgeConfig 的 defineInRange 一一对应：两平台同一口径，
+        // 手改 JSON 不能把值带到文档范围之外（尤其 ruleCommandPermissionLevel 的 0~4 上限）
         return new Config.ConfigValues(
-                getInt("skipHoldThresholdMs", 3000),
+                getInt("skipHoldThresholdMs", 3000, 500, 10000),
                 getBoolean("showSkipHud", true),
-                getInt("skipVoteRatio", 100),
-                getInt("skipHudX", 95),
-                getInt("skipHudY", 90),
-                getInt("voteHudX", 50),
-                getInt("voteHudY", 90),
+                getInt("skipVoteRatio", 100, 10, 100),
+                getInt("skipHudX", 95, 0, 100),
+                getInt("skipHudY", 90, 0, 100),
+                getInt("voteHudX", 50, 0, 100),
+                getInt("voteHudY", 90, 0, 100),
                 getBoolean("debugLogging", false),
-                getInt("triggerPollIntervalLocation", 20),
-                getInt("triggerPollIntervalBiome", 40),
-                getInt("triggerPollIntervalInventory", 20),
-                getInt("triggerPollIntervalStructure", 20),
-                getInt("triggerPollIntervalGamestage", 20),
-                getInt("cameraCenterReportInterval", 5),
-                getInt("ruleCommandPermissionLevel", 2),
+                getInt("triggerPollIntervalLocation", 20, 1, 600),
+                getInt("triggerPollIntervalBiome", 40, 1, 600),
+                getInt("triggerPollIntervalInventory", 20, 1, 600),
+                getInt("triggerPollIntervalStructure", 20, 1, 600),
+                getInt("triggerPollIntervalGamestage", 20, 1, 600),
+                getInt("cameraCenterReportInterval", 5, 1, 600),
+                getInt("ruleCommandPermissionLevel", 2, 0, 4),
                 getBoolean("editorEnabled", true)
         );
     }
@@ -85,10 +87,24 @@ public class FabricConfig implements Config.ConfigProvider {
         save();
     }
 
-    private int getInt(String key, int defaultValue) {
+    private int getInt(String key, int defaultValue, int min, int max) {
         JsonElement element = root.get(key);
         if (element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber()) {
-            return element.getAsInt();
+            int value;
+            try {
+                // 精确解析：小数（3000.5）或溢出（99999999999）不能被 getAsInt 静默截断/回绕
+                value = element.getAsBigDecimal().intValueExact();
+            } catch (ArithmeticException | NumberFormatException e) {
+                LOGGER.warn("配置项不是合法整数，使用默认值 {}: key={} value={} ({})",
+                        defaultValue, key, element, CONFIG_PATH);
+                return defaultValue;
+            }
+            int clamped = Math.max(min, Math.min(max, value));
+            if (clamped != value) {
+                LOGGER.warn("配置项超出范围 {}~{}，已钳制为 {}: key={} value={} ({})",
+                        min, max, clamped, key, value, CONFIG_PATH);
+            }
+            return clamped;
         }
         if (element != null) {
             LOGGER.warn("配置项类型不符，使用默认值 {}: key={} ({})", defaultValue, key, CONFIG_PATH);

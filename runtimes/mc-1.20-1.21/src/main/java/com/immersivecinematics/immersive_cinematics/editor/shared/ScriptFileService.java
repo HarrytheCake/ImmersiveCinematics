@@ -37,7 +37,8 @@ public final class ScriptFileService {
         try (Stream<Path> files = Files.walk(SCRIPTS_DIR, 5)) {
             result.addAll(files
                     .filter(Files::isRegularFile)
-                    .filter(p -> p.toString().endsWith(".json"))
+                    // 与 saveScript 的扩展名口径一致（大小写不敏感），.JSON 不能存得进却列不出
+                    .filter(p -> p.toString().toLowerCase(java.util.Locale.ROOT).endsWith(".json"))
                     .map(p -> SCRIPTS_DIR.relativize(p).toString().replace('\\', '/'))
                     .sorted()
                     .collect(Collectors.toList()));
@@ -103,6 +104,9 @@ public final class ScriptFileService {
 
     /** 归一化后校验目标仍落在 scripts 根内，挡掉 {@code ../} 逃逸。 */
     private static Path resolveSafe(String relativePath) throws IOException {
+        if (relativePath == null || relativePath.isBlank()) {
+            throw new IOException("script path is empty");
+        }
         Path base = SCRIPTS_DIR.toAbsolutePath().normalize();
         Path target = base.resolve(relativePath).normalize();
         if (!target.startsWith(base)) {

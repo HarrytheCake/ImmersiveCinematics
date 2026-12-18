@@ -40,6 +40,12 @@ public class ScriptEventManager {
     public static final ScriptEventManager INSTANCE = new ScriptEventManager();
 
     /**
+     * 暂停握手上报位置的宽限（秒）：覆盖客户端起播与服务端建账的时序差、网络延迟与帧量化。
+     * 超出「墙钟推进 + 宽限」的位置一律不采信（见 {@code reanchor}）。
+     */
+    private static final double POSITION_SLACK_SECONDS = 2.0;
+
+    /**
      * 播放账本：scriptId → 实例 id → 该实例的播放状态。
      * 观看者 / 跳过投票 / 事件时间线全部按实例维护：同一脚本的不同播放请求各记一条、互不干扰；
      * 空实例 id 是“无实例来源”的退化条目，该脚本的全部观看者共用一条。
@@ -166,7 +172,10 @@ public class ScriptEventManager {
             List<Clip> clips = extractEventClips(script);
             Integer scriptRatio = script.getMeta().getSkipVoteRatio();
             int voteRatio = scriptRatio != null ? scriptRatio : Config.skipVoteRatio;
-            pb = new ScriptPlayback(scriptId, iid, clips, player.server.getTickCount(), voteRatio, player.server);
+            double contentEnd = script.hasFiniteContentEnd()
+                    ? script.contentEnd() : Double.POSITIVE_INFINITY;
+            pb = new ScriptPlayback(scriptId, iid, clips, player.server.getTickCount(), voteRatio,
+                    player.server, contentEnd);
             scriptPlaybacks.computeIfAbsent(scriptId, k -> new HashMap<>()).put(iid, pb);
         }
         // 相对玩家激活位置的 CAMERA 关键帧以本位置为基准（与客户端脚本起点的 originPos 同口径）
@@ -433,35 +442,71 @@ public class ScriptEventManager {
      * 状态转换那一帧按上报位置重定 EVENT 时间线基准（{@link ScriptPlayback#timelineAnchorSeconds}）：
      * 暂停期间不处理关键帧，恢复后从上报位置继续推进（退掉墙钟暂停 tick 账本）。
      *
+     * <p>信任边界：只有该实例的观看者可以暂停 / 恢复（与 {@link #handleSeek} 同口径）；
+     * 上报位置还要过 {@link #reanchor} 的合理性边界——暂停握手不重置事件游标，
+     * 无界前跳会把未来 EVENT 命令一次性全部补触发，非观看者更不能冻结别人的时间线。</p>
+     *
      * @param positionClipStart 片段起始秒（{@link Float#NaN} = 无片段覆盖：位置即 {@code positionOffset} 绝对秒）
      * @param positionOffset    片段内偏移秒（{@link Float#NaN} = 未上报 → 保持既有基准不动，回落 tick 推算）
      */
     public void handlePause(ServerPlayer player, String scriptId, String instanceId, boolean paused,
                             float positionClipStart, float positionOffset) {
+        if (player == null) return;
         ScriptPlayback pb = playback(scriptId, instanceId);
         if (pb == null) return;
+        if (!pb.viewers.contains(player.getUUID())) {
+            LOGGER.debug("Pause rejected (not a viewer of script '{}' instance '{}') by player {}",
+                    scriptId, pb.instanceId, player.getName().getString());
+            return;
+        }
 
         int tick = player.server.getTickCount();
         if (paused && !pb.paused) {
-            // 进入暂停
+            // 进入暂停：先按当前天花板校验上报位置，再冻结天花板（暂停期间不随墙钟增长）
+            double ceiling = pb.positionCeilingSeconds();
             pb.paused = true;
-            reanchor(pb, positionClipStart, positionOffset, tick);
+            reanchor(pb, positionClipStart, positionOffset, tick, ceiling);
+            pb.ceilingFrozenSeconds = ceiling;
             LOGGER.debug("Script '{}' paused at tick {} (position {}) by player {}",
                     scriptId, tick, pb.timelineAnchorSeconds, player.getName().getString());
         } else if (!paused && pb.paused) {
-            // 恢复：从上报的内容位置续
+            // 恢复：上报位置不得超过暂停时冻结的天花板；天花板从冻结值重新起算
+            double ceiling = Double.isNaN(pb.ceilingFrozenSeconds)
+                    ? pb.positionCeilingSeconds() : pb.ceilingFrozenSeconds;
             pb.paused = false;
-            reanchor(pb, positionClipStart, positionOffset, tick);
+            reanchor(pb, positionClipStart, positionOffset, tick, ceiling);
+            pb.ceilingBaseSeconds = ceiling;
+            pb.ceilingBaseMillis = System.currentTimeMillis();
+            pb.ceilingFrozenSeconds = Double.NaN;
             LOGGER.debug("Script '{}' resumed at tick {} (position {})",
                     scriptId, tick, pb.timelineAnchorSeconds);
         }
     }
 
-    /** 按上报的内容位置重定时间线基准；未上报（NaN）时保持基准不动（回落 tick 推算，不卡事件）。 */
-    private static void reanchor(ScriptPlayback pb, float positionClipStart, float positionOffset, int tick) {
+    /**
+     * 按上报的内容位置重定时间线基准；未上报（NaN）时保持基准不动（回落 tick 推算，不卡事件）。
+     *
+     * <p>合理性边界（任一不满足只丢弃位置、保持既有基准，暂停态切换照常）：
+     * 位置不得超过墙钟天花板（自播放开始 / 上次 seek 起按真实时间推进 + 宽限，
+     * 暂停期间冻结——反复暂停/恢复也累积不出前跳）、不得超过有限内容末端 + 宽限、
+     * 不得回退到已扫描进度之前（回退只会延迟事件并为之后的前跳攒天花板；
+     * 真正的回退定位走 {@link #handleSeek}，它会同步重置扫描进度与游标）。</p>
+     */
+    private static void reanchor(ScriptPlayback pb, float positionClipStart, float positionOffset,
+                                 int tick, double ceilingSeconds) {
         if (Float.isNaN(positionOffset)) return;
         float position = Float.isNaN(positionClipStart) ? positionOffset : positionClipStart + positionOffset;
         if (!Float.isFinite(position) || position < 0f) return;
+        if (position > ceilingSeconds
+                || position > pb.contentEndSeconds + POSITION_SLACK_SECONDS
+                || (Float.isFinite(pb.scannedThroughSeconds)
+                    && position < pb.scannedThroughSeconds - POSITION_SLACK_SECONDS)) {
+            LOGGER.debug("Pause position rejected for script '{}' instance '{}': {} "
+                            + "(ceiling {}, contentEnd {}, scannedThrough {})",
+                    pb.scriptId, pb.instanceId, position, ceilingSeconds,
+                    pb.contentEndSeconds, pb.scannedThroughSeconds);
+            return;
+        }
         pb.timelineAnchorSeconds = position;
         pb.timelineAnchorTick = tick;
         // 不重置事件游标：重锚沿用既有暂停/恢复行为（向前跨越的事件按边沿区间补扫，向后回退不重复触发）。
@@ -503,6 +548,12 @@ public class ScriptEventManager {
         pb.timelineAnchorSeconds = (float) targetSeconds;
         pb.timelineAnchorTick = tick;
         pb.scannedThroughSeconds = (float) targetSeconds;
+        // seek 是合法定位：暂停握手的位置天花板从目标重新起算（暂停中则冻结在目标 + 宽限）
+        pb.ceilingBaseSeconds = targetSeconds + POSITION_SLACK_SECONDS;
+        pb.ceilingBaseMillis = System.currentTimeMillis();
+        if (pb.paused) {
+            pb.ceilingFrozenSeconds = pb.ceilingBaseSeconds;
+        }
         EventSeekPlan.resetAll(pb.eventClips, pb.eventRuntimes, targetSeconds);
         LOGGER.debug("Script '{}' seeked to {}s at tick {} by player {}",
                 scriptId, targetSeconds, tick, player.getName().getString());
@@ -675,9 +726,30 @@ public class ScriptEventManager {
         float timelineAnchorSeconds = 0f;
         /** 基准建立时的服务端 tick（读数 = 基准 + 其后经过的 tick）。 */
         int timelineAnchorTick;
+        /** 有限内容末端（秒）；无限内容为 {@link Double#POSITIVE_INFINITY}。 */
+        final double contentEndSeconds;
+        /**
+         * 暂停握手位置天花板的基准：天花板 = {@code ceilingBaseSeconds} + 基准后经过的墙钟秒数。
+         * 播放开始 / seek 时重置；暂停期间冻结在 {@link #ceilingFrozenSeconds}，恢复时从冻结值续算，
+         * 因此暂停时长与暂停/恢复次数都不能换来前跳额度。
+         */
+        double ceilingBaseSeconds;
+        long ceilingBaseMillis;
+        /** 暂停时冻结的天花板（秒）；未暂停为 {@link Double#NaN}。 */
+        double ceilingFrozenSeconds = Double.NaN;
+
+        /** 当前暂停握手可采信的最大内容位置（秒）。 */
+        double positionCeilingSeconds() {
+            if (!Double.isNaN(ceilingFrozenSeconds)) {
+                return ceilingFrozenSeconds;
+            }
+            return ceilingBaseSeconds
+                    + Math.max(0L, System.currentTimeMillis() - ceilingBaseMillis) / 1000.0;
+        }
 
         ScriptPlayback(String scriptId, String instanceId, List<Clip> eventClips,
-                       int startTick, int skipVoteRatio, MinecraftServer server) {
+                       int startTick, int skipVoteRatio, MinecraftServer server,
+                       double contentEndSeconds) {
             this.scriptId = scriptId;
             this.instanceId = instanceId;
             this.viewers = new HashSet<>();
@@ -691,6 +763,9 @@ public class ScriptEventManager {
             this.startTick = startTick;
             this.timelineAnchorTick = startTick;
             this.server = server;
+            this.contentEndSeconds = contentEndSeconds;
+            this.ceilingBaseSeconds = POSITION_SLACK_SECONDS;
+            this.ceilingBaseMillis = System.currentTimeMillis();
         }
     }
 }

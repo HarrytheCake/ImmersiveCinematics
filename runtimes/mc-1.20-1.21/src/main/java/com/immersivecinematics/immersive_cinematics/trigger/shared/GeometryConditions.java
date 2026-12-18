@@ -58,6 +58,10 @@ public final class GeometryConditions {
 
     /** 点到 {@code pos} 的距离是否 ≤ {@code radius}（球，含边界）；{@code pos} 缺 x/y/z 分量 → false。 */
     public static boolean inRadius(double x, double y, double z, JsonObject pos, double radius) {
+        // 负半径平方后会变成 |radius| 的球、NaN/无限半径更无意义：非法半径一律不匹配
+        if (!(radius >= 0.0) || !Double.isFinite(radius)) {
+            return false;
+        }
         if (pos == null || !pos.has("x") || !pos.has("y") || !pos.has("z")) {
             return false;
         }
@@ -99,13 +103,23 @@ public final class GeometryConditions {
      * @return 外扩后的条件副本（新对象；原条件不改）
      */
     public static JsonObject expandConditions(JsonObject c, float buffer) {
-        if (c == null || buffer <= 0f) return null;
+        if (c == null || !(buffer > 0f) || !Float.isFinite(buffer)) return null;
         if (!c.has("corner1") || !c.has("corner2")) {
-            if (c.has("position") && c.get("position").isJsonObject()
-                    && c.has("radius") && c.get("radius").isJsonPrimitive()
-                    && c.get("radius").getAsJsonPrimitive().isNumber()) {
+            if (c.has("position") && c.get("position").isJsonObject()) {
+                // radius 可省略（schema 缺省 0）：省略时外扩结果就是 buffer 本身，
+                // 不能因为没写 radius 就把 exit_buffer 整个丢掉
+                float base = 0f;
+                if (c.has("radius")) {
+                    if (!c.get("radius").isJsonPrimitive()
+                            || !c.get("radius").getAsJsonPrimitive().isNumber()) {
+                        return null;
+                    }
+                    base = c.get("radius").getAsFloat();
+                    if (!Float.isFinite(base)) return null;
+                    base = Math.max(0f, base);
+                }
                 JsonObject expanded = c.deepCopy();
-                expanded.addProperty("radius", c.get("radius").getAsFloat() + buffer);
+                expanded.addProperty("radius", base + buffer);
                 return expanded;
             }
             return null;
@@ -150,6 +164,12 @@ public final class GeometryConditions {
      */
     public static boolean facingInRange(float yaw, float pitch,
                                         float yaw1, float pitch1, float yaw2, float pitch2) {
+        // NaN 参与 < / > 比较恒为 false，会被误判为「在区间内」：非有限输入一律不匹配
+        if (!Float.isFinite(yaw) || !Float.isFinite(pitch)
+                || !Float.isFinite(yaw1) || !Float.isFinite(pitch1)
+                || !Float.isFinite(yaw2) || !Float.isFinite(pitch2)) {
+            return false;
+        }
         if (pitch < Math.min(pitch1, pitch2) || pitch > Math.max(pitch1, pitch2)) return false;
 
         float wrappedYaw = Mth.wrapDegrees(yaw);
